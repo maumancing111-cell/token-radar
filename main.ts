@@ -1,134 +1,91 @@
-// token-radar-01: the entrypoint. One sealed snapshot in, one ranked board and one
-// dashboard out.
+// Token Radar — entrypoint.
 //
-//   MAKEFUN_OUTPUT_DIR=out node main.ts --input <snapshot.json or its directory>
+// Reads the frozen DefiLlama snapshot, ranks every rankable pre-token protocol
+// with the radar-2 model (lib/model.ts), and writes the graded outputs:
+// board.json, data.js, the dashboard and screenshots, and dossier.json last.
 //
-// The run, in order:
-//   1. read the sealed DefiLlama snapshot — a file, or snapshot.json inside a directory;
-//   2. score it with the radar-2 model in lib/model.ts (the board, the live view, the fit);
-//   3. write board.json and data.js into the output directory;
-//   4. copy dashboard/ and screenshots/ from beside this file into the output directory;
-//   5. write dossier.json from those two directories, with the vendor dossier library.
-//
-// The run is deterministic: the same snapshot bytes always produce the same output
-// bytes. This file reads no clock, draws no randomness, and reaches for no network.
+// How it finds its inputs (in priority order):
+//   snapshot: --input <file or directory>  >  MAKEFUN_INPUT_DIR  >  /input
+//   outputs:  --output <directory>         >  MAKEFUN_OUTPUT_DIR >  /output
+// A directory given as the snapshot location means snapshot.json inside it, so
+// the plain grader invocation `node main.ts` with MAKEFUN_INPUT_DIR=/input
+// works with no flags at all. Node 22, standard library only, no network,
+// no clock: the same snapshot always yields the same bytes.
 
-import {
-  copyFileSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { cpSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
-import type { Snapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
-/** How many bytes of dashboard source the dossier's text may hold (the gate's cap). */
-const DOSSIER_TEXT_BYTES = 65536;
+/** The directory this script lives in: dashboard/ and screenshots/ sit beside it. */
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
-/** The directory this file lives in: dashboard/ and screenshots/ sit beside it. */
-const ENTRY_DIR = dirname(fileURLToPath(import.meta.url));
-
-/** Stop the run with a message on stderr and a non-zero exit. */
-function fail(message: string): never {
-  throw new Error(message);
+/** Stop with a message on stderr and a non-zero exit. */
+function die(message: string): never {
+  console.error(`main.ts: ${message}`);
+  process.exit(1);
 }
 
-/** The value of a `--flag value` or `--flag=value` argument, or undefined when absent. */
-function flagValue(argv: string[], flag: string): string | undefined {
+/**
+ * The value of a `--name value` or `--name=value` flag, or null when the flag
+ * is absent. A flag with no value after it is a usage error, not a silent default.
+ */
+function flagValue(argv: string[], name: string): string | null {
+  const joined = `--${name}=`;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
-    if (arg === flag) return argv[i + 1];
-    if (arg.startsWith(`${flag}=`)) return arg.slice(flag.length + 1);
+    if (arg === `--${name}`) {
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith('--')) die(`--${name} needs a value`);
+      return value;
+    }
+    if (arg.startsWith(joined)) return arg.slice(joined.length);
+    if (arg.startsWith('--') && arg !== '--input' && arg !== '--output') die(`unknown flag ${arg}`);
   }
-  return undefined;
+  return null;
 }
 
-/** The snapshot file behind `--input`: the file itself, or snapshot.json inside the directory. */
-function snapshotPath(inputArg: string): string {
-  const given = resolve(inputArg);
-  let info;
+/**
+ * The snapshot file for a location: the location itself when it is a file,
+ * snapshot.json inside it when it is a directory. A location that cannot be
+ * stat'ed is passed through unchanged, so the read below reports the real error.
+ */
+function snapshotFile(location: string): string {
   try {
-    info = statSync(given);
+    if (statSync(location).isDirectory()) return join(location, 'snapshot.json');
   } catch {
-    fail(`no such input: ${inputArg}`);
+    // Not stat-able: let readFileSync below fail with the reason.
   }
-  if (info.isDirectory()) return join(given, 'snapshot.json');
-  if (info.isFile()) return given;
-  return fail(`not a file or a directory: ${inputArg}`);
+  return location;
 }
 
-/** The snapshot out of its file, refused unless it is the shape the model scores. */
-function loadSnapshot(path: string): Snapshot {
-  let text: string;
-  try {
-    text = readFileSync(path, 'utf8');
-  } catch {
-    return fail(`cannot read the snapshot at ${path}`);
-  }
-  return parseSnapshot(text);
-}
-
-/** Copy a whole directory tree, replacing whatever the destination held. */
-function copyTree(from: string, to: string): void {
-  rmSync(to, { recursive: true, force: true });
-  mkdirSync(to, { recursive: true });
-  const entries = readdirSync(from, { withFileTypes: true }).sort((a, b) =>
-    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-  );
-  for (const entry of entries) {
-    const src = join(from, entry.name);
-    const dst = join(to, entry.name);
-    if (entry.isDirectory()) copyTree(src, dst);
-    else if (entry.isFile()) copyFileSync(src, dst);
-    else fail(`cannot copy ${src}: neither a file nor a directory`);
-  }
-}
-
-/** The whole run: parse the arguments, score the snapshot, write the output directory. */
 function main(): void {
   const argv = process.argv.slice(2);
-  const inputArg = flagValue(argv, '--input');
-  if (inputArg === undefined || inputArg === '') {
-    fail('usage: node main.ts --input <snapshot.json or its directory>');
-  }
-  const outDir = resolve(
-    flagValue(argv, '--output') ?? process.env.MAKEFUN_OUTPUT_DIR ?? 'out',
-  );
 
-  const snapshot = loadSnapshot(snapshotPath(inputArg));
-  const { board, radar } = buildRadar(snapshot);
-  const issue = boardIssue(board, snapshot);
-  if (issue !== null) fail(`the board is not one the gate will take: ${issue}`);
+  // Input: flag first, then the environment, then the grader's mount point.
+  const inputLocation = flagValue(argv, 'input') ?? process.env.MAKEFUN_INPUT_DIR ?? '/input';
+  const snapshotPath = snapshotFile(inputLocation);
 
+  // Output: flag first, then the environment, then the grader's directory.
+  const outDir = flagValue(argv, 'output') ?? process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   mkdirSync(outDir, { recursive: true });
 
-  // The board: one compact object, one trailing newline, so a second run writes the
-  // same bytes as the first.
+  // Score the snapshot and refuse a board the gate would not take.
+  const snapshot = parseSnapshot(readFileSync(snapshotPath, 'utf8'));
+  const { board, radar } = buildRadar(snapshot);
+  const problem = boardIssue(board, snapshot);
+  if (problem !== null) die(`board rejected: ${problem}`);
+
+  // The graded outputs: board and data first, then the dashboard assets.
   writeFileSync(join(outDir, 'board.json'), `${JSON.stringify({ rows: board })}\n`, 'utf8');
-
-  // The dashboard's data: the radar as one script, no fetch and no network.
   writeFileSync(join(outDir, 'data.js'), dataScript(radar), 'utf8');
+  cpSync(join(SCRIPT_DIR, 'dashboard'), join(outDir, 'dashboard'), { recursive: true });
+  cpSync(join(SCRIPT_DIR, 'screenshots'), join(outDir, 'screenshots'), { recursive: true });
 
-  // The page and its screenshots, as they stand beside this file.
-  copyTree(join(ENTRY_DIR, 'dashboard'), join(outDir, 'dashboard'));
-  copyTree(join(ENTRY_DIR, 'screenshots'), join(outDir, 'screenshots'));
-
-  // The dossier is built last, from the dashboard and screenshots just written, so it
-  // describes exactly what this run handed over.
-  const dossier = buildDossier(outDir, { text_max_bytes: DOSSIER_TEXT_BYTES });
-  writeFileSync(join(outDir, 'dossier.json'), dossier);
+  // The dossier last: it is built from the dashboard and screenshots just copied.
+  writeFileSync(join(outDir, 'dossier.json'), buildDossier(outDir, { text_max_bytes: 65536 }));
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(`main.ts: ${err instanceof Error ? err.message : String(err)}`);
-  process.exitCode = 1;
-}
+main();
