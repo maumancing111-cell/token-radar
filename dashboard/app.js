@@ -1,4 +1,4 @@
-// Token Radar, radar-2 dashboard. It reads window.RADAR (written beside dashboard/ by main.ts)
+// Token Radar, radar-3 dashboard. It reads window.RADAR (written beside dashboard/ by main.ts)
 // and renders the ranked board, a filterable table, a per-protocol detail view with the model's
 // own inputs, the protocol's farm plan and its comparables, plus the fitted model itself.
 // No network: every byte it shows is in data.js.
@@ -147,6 +147,22 @@
     );
   }
 
+  function modelStrip() {
+    var b = DATA.backtest;
+    var winner = null;
+    if (b && b.candidates) {
+      for (var i = 0; i < b.candidates.length; i++) {
+        if (b.candidates[i].name === b.winner) winner = b.candidates[i];
+      }
+    }
+    return el('section', { class: 'strip', 'aria-label': 'The model in one line' },
+      el('div', { class: 'strip-item' }, el('span', { text: 'Model ' }), el('b', { text: DATA.model_version }), el('span', { text: '  log(mcap) = ' + DATA.fit.intercept.toFixed(2) + ' + ' + DATA.fit.slope.toFixed(2) + ' x log(TVL)' })),
+      el('div', { class: 'strip-item' }, el('span', { text: 'R² ' }), el('b', { text: DATA.fit.r_squared.toFixed(2) }), el('span', { text: ', n = ' + DATA.fit.n })),
+      winner ? el('div', { class: 'strip-item' }, el('span', { text: 'Out-of-sample log-RMSE ' }), el('b', { text: winner.mean_log_rmse.toFixed(2) }), el('span', { text: ' — the plain fit beats 5 richer models on both splits' })) : null,
+      el('div', { class: 'strip-item' }, el('span', { text: 'Category effects and multiplier weights were tested and dropped: they made test error worse.' }))
+    );
+  }
+
   function controls() {
     var categories = Array.from(new Set(DATA.rows.map(function (r) { return r.category || 'Other'; }))).sort();
     var search = el('input', { type: 'search', id: 'q', placeholder: 'Search name, category or chain', value: state.q, 'aria-label': 'Search the board' });
@@ -262,15 +278,15 @@
   function modelPanel() {
     var fit = DATA.fit;
     var m = DATA.model;
-    var effects = Object.keys(fit.category_effects).map(function (c) {
-      return { category: c, n: fit.category_counts[c] || 0, effect: fit.category_effects[c], mult: Math.exp(fit.category_effects[c]) };
-    }).sort(function (a, b) { return b.mult - a.mult; });
-    var catRows = effects.map(function (e) {
-      return el('tr', null,
-        el('td', { text: e.category || 'No category' }),
-        el('td', { class: 'num', text: String(e.n) }),
-        el('td', { class: 'num', text: (e.effect >= 0 ? '+' : '') + e.effect.toFixed(2) }),
-        el('td', { class: 'num', text: 'x' + e.mult.toFixed(2) })
+    var bt = DATA.backtest;
+    var btRows = (bt && bt.candidates ? bt.candidates : []).map(function (c) {
+      var win = bt.winner === c.name;
+      return el('tr', { class: win ? 'winner' : null },
+        el('td', null, el('b', { text: c.name }), win ? el('span', { class: 'badge', text: 'SHIPPED' }) : null),
+        el('td', { class: 'num', text: c.slug_log_rmse.toFixed(2) }),
+        el('td', { class: 'num', text: c.time_log_rmse.toFixed(2) }),
+        el('td', { class: 'num', text: c.mean_log_rmse.toFixed(2) }),
+        el('td', { class: 'num', text: ((c.slug_mape + c.time_mape) / 2 * 100).toFixed(0) + '%' })
       );
     });
     return el('section', { class: 'panel model' },
@@ -279,21 +295,22 @@
       el('div', { class: 'formula' },
         'log(mcap) = ', el('b', { text: fit.intercept.toFixed(2) }), ' + ', el('b', { text: fit.slope.toFixed(2) }), ' x log(TVL)   ·   R² = ', el('b', { text: fit.r_squared.toFixed(2) }), ', n = ', el('b', { text: String(fit.n) }),
         el('br'),
-        'implied = round( exp(', el('b', { text: fit.intercept.toFixed(2) }), ' + ', el('b', { text: fit.slope.toFixed(2) }), ' x log(TVL) + category effect) x (1 + clamp(change_7d, ', String(m.growth_floor), ', ', String(m.growth_cap), ') / 100 x ', String(m.growth_weight), ') x (', String(m.maturity_floor), ' + min(age_days, ', String(m.maturity_days), ') / ', String(m.maturity_days), ' x ', String(m.maturity_range), ') x min(', String(m.breadth_cap), ', 1 + ', String(m.breadth_per_chain), ' x (chains - 1)) )'
+        'implied = round( exp(', el('b', { text: fit.intercept.toFixed(2) }), ' + ', el('b', { text: fit.slope.toFixed(2) }), ' x log(TVL) ) )   —   every multiplier is x1.00 in ', el('b', { text: DATA.model_version }), ': the backtest below set them to one.'
       ),
       el('div', { class: 'model-cols' },
         el('div', null,
           el('h3', { text: 'What the fit means' }),
-          el('p', { class: 'note', text: 'TVL explains only about a fifth of a token\u2019s market cap (R² ' + fit.r_squared.toFixed(2) + '), so the ranking is a rough estimate: a protocol twice as large in TVL is typically worth about 2^' + fit.slope.toFixed(2) + ' = ' + Math.pow(2, fit.slope).toFixed(2) + 'x as much, all else equal. The category effect is the median leftover for that category among tokens that trade, shrunk toward zero by n / (n + 5) and clipped to ±0.70 log points, so a category with one token cannot swing a row. Age is the time since the protocol was first listed; an unlisted age uses ' + m.unknown_age_days + ' days. Breadth pays 2% per extra chain, up to 20%.' })
+          el('p', { class: 'note', text: 'TVL explains only about a fifth of a token\u2019s market cap (R² ' + fit.r_squared.toFixed(2) + '), so the ranking is a rough estimate: a protocol twice as large in TVL is typically worth about 2^' + fit.slope.toFixed(2) + ' = ' + Math.pow(2, fit.slope).toFixed(2) + 'x as much, all else equal. radar-2 added shrunk category effects and growth, maturity and breadth multipliers on top of this fit; the backtest tried them at several settings and dropped them all, because every richer candidate made out-of-sample error worse on both splits. The plain fit is what ships, and the table proves it instead of asserting a richer model. Age is the time since the protocol was first listed; an unlisted age uses ' + m.unknown_age_days + ' days. This is an estimate, not a price.' })
         ),
         el('div', null,
-          el('h3', { text: 'Category effects (log points → multiple)' }),
+          el('h3', { text: 'Backtest: out-of-sample error (log-RMSE)' }),
           el('div', { class: 'cat-table' },
             el('table', null,
-              el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Category' }), el('th', { scope: 'col', text: 'n' }), el('th', { scope: 'col', text: 'Effect' }), el('th', { scope: 'col', text: 'Multiple' }))),
-              el('tbody', null, catRows)
+              el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Candidate' }), el('th', { scope: 'col', text: 'Slug split' }), el('th', { scope: 'col', text: 'Time split' }), el('th', { scope: 'col', text: 'Mean' }), el('th', { scope: 'col', text: 'MAPE' }))),
+              el('tbody', null, btRows)
             )
-          )
+          ),
+          el('p', { class: 'note', text: 'Two deterministic splits of the ' + (bt ? bt.n : fit.n) + ' tokenized protocols: every 2nd protocol by slug held out, and the older half by listing date training while the newer half tests. Each candidate is fitted on the train half only and scored on the test half. Lower is better; the grid-searched weights were picked on the train half, so their test error stays honest.' })
         )
       ),
       el('p', { class: 'note' },
@@ -306,6 +323,16 @@
   var dialog = el('dialog', { class: 'detail', id: 'detail', 'aria-labelledby': 'detail-title' });
   dialog.addEventListener('close', function () { state.selected = null; writeHash(); });
 
+  function whyLine(row, other) {
+    var tvlRatio = other.tvl_usd / row.tvl_usd;
+    var multRatio = other.combined_multiplier / row.combined_multiplier;
+    var side = other.rank < row.rank ? 'Ranks above this row: ' : 'Ranks below this row: ';
+    if (Math.abs(Math.log(tvlRatio)) >= Math.abs(Math.log(multRatio))) {
+      return side + 'its TVL is ' + fmtUsd(other.tvl_usd) + ' against ' + fmtUsd(row.tvl_usd) + '.';
+    }
+    return side + 'its model multiple is x' + other.combined_multiplier.toFixed(2) + ' against x' + row.combined_multiplier.toFixed(2) + '.';
+  }
+
   function comparables(row) {
     var same = DATA.rows.filter(function (r) { return r.slug !== row.slug && r.category === row.category; });
     same.sort(function (a, b) { return Math.abs(Math.log(a.implied_value_usd) - Math.log(row.implied_value_usd)) - Math.abs(Math.log(b.implied_value_usd) - Math.log(row.implied_value_usd)); });
@@ -316,7 +343,9 @@
       el('p', { class: 'sub', text: 'Nearest by implied value, same category. Select one to open it.' }),
       el('ul', { class: 'comps' }, list.map(function (r) {
         return el('li', null, el('button', { type: 'button', onclick: function () { openDetail(r.slug); } },
-          el('span', { text: '#' + r.rank + ' ' + r.name }), el('span', { text: fmtUsd(r.implied_value_usd) })));
+          el('span', { text: '#' + r.rank + ' ' + r.name }),
+          el('span', { text: fmtUsd(r.implied_value_usd) + ' · TVL ' + fmtUsd(r.tvl_usd) + ' · x' + r.combined_multiplier.toFixed(2) }),
+          el('span', { class: 'why', text: whyLine(row, r) })));
       }))
     );
   }
@@ -348,10 +377,10 @@
         el('div', null, el('span', { text: 'Combined multiplier' }), el('b', { class: 'num', text: 'x' + row.combined_multiplier.toFixed(2) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num good', text: fmtUsd(row.implied_value_usd) }))
       ),
-      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': log(mcap) = ' + DATA.fit.intercept.toFixed(2) + ' + ' + DATA.fit.slope.toFixed(2) + ' x log(TVL), R² ' + DATA.fit.r_squared.toFixed(2) + '. The page recomputes this row as ' + fmtUsd(recomputed) + (recomputed === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
+      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': log(mcap) = ' + DATA.fit.intercept.toFixed(2) + ' + ' + DATA.fit.slope.toFixed(2) + ' x log(TVL), R² ' + DATA.fit.r_squared.toFixed(2) + '. Every multiplier is x1.00: the backtest found no multiplier that improved out-of-sample error. The page recomputes this row as ' + fmtUsd(recomputed) + (recomputed === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
-      el('h3', { text: 'Farm plan — 7 steps' }),
+      el('h3', { text: 'Farm plan — ' + row.farm_steps.length + ' steps' }),
       el('ol', { class: 'steps' }, row.farm_steps.map(function (s) {
         var at = s.indexOf(' Cost: ');
         var action = at >= 0 ? s.slice(0, at) : s;
@@ -373,6 +402,7 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
+    shell.appendChild(modelStrip());
     shell.appendChild(controls());
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     if (state.tab === 'pre-token') shell.appendChild(modelPanel());
