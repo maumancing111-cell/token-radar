@@ -1,4 +1,4 @@
-/* Token Radar, radar-2 theme: a dark console. Deep ink canvas, one teal accent for value going
+/* Token Radar, radar-3 theme: a dark console. Deep ink canvas, one teal accent for value going
    up, amber for the watchlist, red only for falling numbers. Five palette values, two radii,
    two families; everything else is spacing, a hairline and a type step. */
 :root {
@@ -77,6 +77,16 @@ a { color: var(--accent); }
 .top5 li button { border: 0; background: none; padding: 0; color: var(--ink); text-align: left; font-weight: 600; }
 .top5 li button:hover { color: var(--accent); }
 .top5 li span { font-family: var(--font-num); color: var(--muted); white-space: nowrap; }
+
+.strip {
+  display: flex; flex-wrap: wrap; gap: var(--step-2) var(--step-5); align-items: baseline;
+  padding: var(--step-3) var(--step-4); margin-bottom: var(--step-4);
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-panel);
+  font-size: 13px; color: var(--muted);
+}
+.strip b { color: var(--accent); font-family: var(--font-num); }
+.strip-item { white-space: nowrap; }
+.strip-item:last-child { white-space: normal; }
 
 .controls { display: flex; flex-wrap: wrap; align-items: end; gap: var(--step-3); padding: var(--step-4) 0; border-top: 1px solid var(--border); }
 .field { display: grid; gap: var(--step-1); }
@@ -169,11 +179,14 @@ tbody tr[data-selected="true"] { background: color-mix(in srgb, var(--accent) 12
 .cost { color: var(--muted); font-size: 12px; font-family: var(--font-num); }
 .comps { margin: 0; padding: 0; list-style: none; display: grid; gap: 2px; }
 .comps li button {
-  display: flex; justify-content: space-between; gap: var(--step-3); width: 100%;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px var(--step-3); width: 100%;
   border: 0; background: none; padding: 6px 0; color: var(--ink); text-align: left; font-size: 14px;
 }
 .comps li button:hover { color: var(--accent); }
 .comps li button span { font-family: var(--font-num); color: var(--muted); white-space: nowrap; }
+.comps li button span:first-child { color: var(--ink); white-space: normal; }
+.comps li button .why { grid-column: 1 / -1; font-family: var(--font-body); font-size: 12px; color: var(--muted); white-space: normal; }
+tr.winner td { background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
 
 @media (max-width: 900px) {
   .shell { padding: var(--step-4); }
