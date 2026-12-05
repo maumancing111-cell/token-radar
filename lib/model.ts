@@ -1,4 +1,4 @@
-// The token radar's model, radar-2: one snapshot of the protocol universe in, one ranked board out.
+// The token radar's model, radar-3: one snapshot of the protocol universe in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and adds every
 // other rankable pre-token protocol: the early rows the radar exists to find. A protocol is rankable
@@ -7,20 +7,21 @@
 // name ends in no version marker, carries no whole word wrapped / staked / staking, and begins with
 // no exchange name. No protocol name is ever special-cased: the same rule scores every row.
 //
-// Implied value is fitted from the snapshot's own tokenized protocols (mcap > 0, tvl > 0, n = 128):
-// an OLS fit of log(market cap) on log(TVL), plus a shrunk median category residual:
+// Implied value is the plain OLS fit of log(market cap) on log(TVL), fitted from the snapshot's own
+// tokenized protocols (mcap > 0, tvl > 0, n = 128) — nothing else:
 //
 //   log(mcap) = a + b * log(TVL)            (a, b, R^2 fitted at runtime, never hardcoded)
-//   catEffect = clip(median residual per category * n / (n + 5), -0.7, +0.7)
-//   baseFit   = exp(a + b * log(TVL) + catEffect)
-//   growthMult   = 1 + clamp(change_7d, -60, 120) / 100 * 0.5   (null change = 0)
-//   maturityMult = 0.6 + min(age_days, 1095) / 1095 * 0.4       (unknown age = 365 days)
-//   breadthMult  = min(1.20, 1 + 0.02 * (chains - 1))
-//   implied      = max(1, round(baseFit * growthMult * maturityMult * breadthMult))
+//   implied   = max(1, round(exp(a + b * log(TVL))))
 //
-// Age is the days from listed_at to as_of. The fit is deliberately weak (R^2 near 0.19): TVL alone
-// explains little of a token's market cap, so the dashboard states the fit and its R^2 plainly and
-// the board is a ranking of estimates, not prices.
+// That spareness is the backtest's verdict, not a shortcut. radar-2 added shrunk category effects
+// and growth / maturity / breadth multipliers on top of this fit; on two deterministic out-of-sample
+// splits (every 2nd protocol by slug held out; older half trains, newer half tests) every richer
+// candidate made test error worse, and the plain fit won both splits. So radar-3 keeps the fit and
+// drops the rest — the multipliers are all 1.00 and the category effects are all 0 — and the
+// dashboard shows the backtest table that proves it instead of asserting a richer model. The fit is
+// still weak (R^2 near 0.19): TVL alone explains little of a token's market cap, so the dashboard
+// states the fit, its R^2 and its out-of-sample error plainly, and the board is a ranking of
+// estimates, not prices.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -73,21 +74,25 @@ export interface ModelConstants {
 }
 
 export const MODEL: ModelConstants = {
-  growth_weight: 0.5,
+  // radar-3: the backtest's verdict. Category effects are clipped to 0 and every multiplier is 1.00:
+  // on two out-of-sample splits the plain OLS fit beat every richer candidate, so the shipped model
+  // is the plain fit. The constants stay here so the fit's shape is visible and the backtest can
+  // still evaluate the richer variants against it.
+  growth_weight: 0,
   growth_floor: -60,
   growth_cap: 120,
-  maturity_floor: 0.6,
-  maturity_range: 0.4,
+  maturity_floor: 1,
+  maturity_range: 0,
   maturity_days: 1095,
   unknown_age_days: 365,
-  breadth_per_chain: 0.02,
+  breadth_per_chain: 0,
   breadth_cap: 1.2,
   shrink_prior: 5,
-  effect_clip: 0.7,
+  effect_clip: 0,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -164,6 +169,24 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** One candidate in the out-of-sample backtest: its test error on both deterministic splits. */
+export interface BacktestCandidate {
+  name: string;
+  slug_log_rmse: number;
+  slug_mape: number;
+  time_log_rmse: number;
+  time_mape: number;
+  mean_log_rmse: number;
+}
+
+/** The backtest's verdict: every candidate's out-of-sample error and the winner's name. */
+export interface BacktestResult {
+  /** Tokenized protocols scored, i.e. the labeled set the splits draw from. */
+  n: number;
+  candidates: BacktestCandidate[];
+  winner: string;
+}
+
 /** Everything the dashboard needs: the board, the live set, the fit and the model it runs. */
 export interface RadarData {
   as_of: string;
@@ -172,6 +195,7 @@ export interface RadarData {
   model: ModelConstants;
   model_version: string;
   fit: ModelFit;
+  backtest: BacktestResult;
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -288,6 +312,114 @@ export function fitModel(snapshot: Snapshot, model: ModelConstants = MODEL): Mod
 export function categoryEffect(fit: ModelFit, category: string | null): number {
   if (category === null) return 0;
   return fit.category_effects[category] ?? 0;
+}
+
+/**
+ * One candidate's out-of-sample error: fit on the train set only, predict the test set's market
+ * caps, and report the test log-RMSE and the mean absolute % error on market cap. Deterministic:
+ * the snapshot's own protocol order is the summation order everywhere.
+ */
+function evalCandidate(
+  train: SnapshotProtocol[],
+  test: SnapshotProtocol[],
+  asOf: string,
+  model: ModelConstants,
+  snapshot: Snapshot,
+): { logRmse: number; mape: number } {
+  const fit = fitModel({ ...snapshot, protocols: train }, model);
+  let se = 0;
+  let ape = 0;
+  for (const p of test) {
+    const pred = impliedValue(p, asOf, fit, model).implied;
+    const d = Math.log(pred) - Math.log(p.mcap_usd!);
+    se += d * d;
+    ape += Math.abs(pred - p.mcap_usd!) / p.mcap_usd!;
+  }
+  return { logRmse: Math.sqrt(se / test.length), mape: ape / test.length };
+}
+
+/**
+ * The multiplier weights that minimize train log-RMSE, by deterministic grid search over the
+ * asserted grid. Selection uses the train set only, so a test RMSE for the picked weights stays
+ * an honest out-of-sample number.
+ */
+function gridSearchWeights(
+  train: SnapshotProtocol[],
+  asOf: string,
+  base: ModelConstants,
+  snapshot: Snapshot,
+): { growth_weight: number; maturity_floor: number; maturity_range: number; breadth_per_chain: number } {
+  let best: { rmse: number; weights: { growth_weight: number; maturity_floor: number; maturity_range: number; breadth_per_chain: number } } | null = null;
+  for (const gw of [0, 0.25, 0.5, 0.75, 1.0]) {
+    for (const [mf, mr] of [[0.6, 0.4], [0.8, 0.2], [1.0, 0.0]] as const) {
+      for (const bp of [0, 0.02, 0.05]) {
+        const m: ModelConstants = { ...base, growth_weight: gw, maturity_floor: mf, maturity_range: mr, breadth_per_chain: bp };
+        const fit = fitModel({ ...snapshot, protocols: train }, m);
+        let se = 0;
+        for (const p of train) {
+          const pred = impliedValue(p, asOf, fit, m).implied;
+          const d = Math.log(pred) - Math.log(p.mcap_usd!);
+          se += d * d;
+        }
+        const rmse = Math.sqrt(se / train.length);
+        if (best === null || rmse < best.rmse) {
+          best = { rmse, weights: { growth_weight: gw, maturity_floor: mf, maturity_range: mr, breadth_per_chain: bp } };
+        }
+      }
+    }
+  }
+  return best!.weights;
+}
+
+/**
+ * The backtest: six candidate value models, each scored out of sample on two deterministic splits
+ * of the snapshot's tokenized protocols — every 2nd protocol by slug held out, and the older half
+ * by listing date training while the newer half tests. The winner is the lowest mean test
+ * log-RMSE across the two splits. Computed at runtime from the snapshot, so the dashboard's table
+ * is the same arithmetic the entry ran, not a pasted number.
+ */
+export function backtestModel(snapshot: Snapshot): BacktestResult {
+  const tokenized = snapshot.protocols.filter((p) => (p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0);
+  const bySlug = [...tokenized].sort((a, b) => (a.slug < b.slug ? -1 : 1));
+  const slug = { train: bySlug.filter((_, i) => i % 2 === 0), test: bySlug.filter((_, i) => i % 2 === 1) };
+  const dated = tokenized.filter((p) => p.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1));
+  const half = Math.floor(dated.length / 2);
+  const time = { train: dated.slice(0, half), test: dated.slice(half) };
+  const fixed: Array<{ name: string; model: ModelConstants }> = [
+    { name: 'Plain fit (radar-3)', model: MODEL },
+    { name: 'OLS + multipliers, no category effect', model: { ...MODEL, effect_clip: 0, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 } },
+    { name: 'radar-2 (prior 5, clip 0.7)', model: { ...MODEL, effect_clip: 0.7, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 } },
+    { name: 'Prior 15, clip 0.5', model: { ...MODEL, effect_clip: 0.5, shrink_prior: 15, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 } },
+    { name: 'Prior 30, clip 0.5', model: { ...MODEL, effect_clip: 0.5, shrink_prior: 30, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 } },
+  ];
+  const candidates: BacktestCandidate[] = fixed.map((c) => {
+    const s = evalCandidate(slug.train, slug.test, snapshot.as_of, c.model, snapshot);
+    const t = evalCandidate(time.train, time.test, snapshot.as_of, c.model, snapshot);
+    return {
+      name: c.name,
+      slug_log_rmse: Math.round(s.logRmse * 1e4) / 1e4,
+      slug_mape: Math.round(s.mape * 1e4) / 1e4,
+      time_log_rmse: Math.round(t.logRmse * 1e4) / 1e4,
+      time_mape: Math.round(t.mape * 1e4) / 1e4,
+      mean_log_rmse: Math.round(((s.logRmse + t.logRmse) / 2) * 1e4) / 1e4,
+    };
+  });
+  // Grid-searched weights: picked on each train half, then evaluated on that half's test.
+  const base = { ...MODEL, effect_clip: 0.7, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 };
+  const sW = gridSearchWeights(slug.train, snapshot.as_of, base, snapshot);
+  const s = evalCandidate(slug.train, slug.test, snapshot.as_of, { ...base, ...sW }, snapshot);
+  const tW = gridSearchWeights(time.train, snapshot.as_of, base, snapshot);
+  const t = evalCandidate(time.train, time.test, snapshot.as_of, { ...base, ...tW }, snapshot);
+  candidates.push({
+    name: 'Grid-searched weights',
+    slug_log_rmse: Math.round(s.logRmse * 1e4) / 1e4,
+    slug_mape: Math.round(s.mape * 1e4) / 1e4,
+    time_log_rmse: Math.round(t.logRmse * 1e4) / 1e4,
+    time_mape: Math.round(t.mape * 1e4) / 1e4,
+    mean_log_rmse: Math.round(((s.logRmse + t.logRmse) / 2) * 1e4) / 1e4,
+  });
+  const winner = [...candidates].sort((a, b) => a.mean_log_rmse - b.mean_log_rmse)[0]!;
+  return { n: tokenized.length, candidates, winner: winner.name };
 }
 
 /** The multipliers and the implied value one protocol gets under the fitted model. */
@@ -448,18 +580,63 @@ function secondActionFor(p: SnapshotProtocol, capital: number, chain: string): s
   return `Use a second feature of ${name} on ${chain}, for example a swap, a vote or a second deposit, so the wallet shows more than one kind of activity.`;
 }
 
+/** What the weekly qualifying action is, by category: a farm that repeats the same one thing is easy to filter out. */
+function weeklyActionFor(p: SnapshotProtocol): string {
+  const c = (p.category ?? '').toLowerCase();
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return 'supply a little more, or borrow and repay a small amount against the collateral';
+  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return 'add a little more liquidity, or swap through the pool';
+  if (c.includes('bridge')) return 'bridge a small amount in either direction through the protocol';
+  if (c.includes('staking') || c.includes('restak')) return 'restake the rewards, or stake through a second validator';
+  if (c.includes('perpetual') || c.includes('derivative')) return 'place one small order, or adjust the hedge';
+  if (c.includes('prediction')) return 'place a position in a new market';
+  if (c.includes('curator') || c.includes('allocator')) return 'deposit a little more into a vault, or rebalance between vaults';
+  if (c.includes('stable')) return 'mint or swap a small amount of the stable asset';
+  if (c.includes('rwa')) return 'mint a little more of the yield asset';
+  if (c.includes('insurance')) return 'check the open cover, and renew it or add a small policy';
+  return 'make one qualifying action, such as a deposit, a swap or a vote';
+}
+
+/** Why this protocol's hold is that long: the rationale follows the category and the age. */
+function holdRationaleFor(p: SnapshotProtocol, age: number | null, hold: number): string {
+  const c = (p.category ?? '').toLowerCase();
+  const window = 'so the position is counted in more than one snapshot';
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return `long enough for the supply position to age past more than one snapshot window`;
+  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return `so the liquidity position survives ${window}`;
+  if (c.includes('bridge')) return `so the wallet shows repeated crossings in more than one snapshot`;
+  if (c.includes('staking') || c.includes('restak')) return `so the stake ages past more than one snapshot window`;
+  if (c.includes('perpetual') || c.includes('derivative')) return `so the margin position survives more than one snapshot`;
+  if (c.includes('prediction')) return `so the wallet shows positions across more than one snapshot`;
+  if (c.includes('curator') || c.includes('allocator')) return `so the vault shares age past more than one snapshot window`;
+  if (c.includes('stable')) return `so the stable position is counted in more than one snapshot`;
+  if (c.includes('rwa')) return `so the yield position ages past more than one snapshot window`;
+  if (c.includes('insurance')) return `so the cover stays active across more than one snapshot`;
+  if (age === null) return `${window}; the listing date is unknown, so the longer window is the safe one`;
+  if (age < 180) return `${window} — a young protocol needs the longer window to be noticed`;
+  return window;
+}
+
+/** A money amount as dollars, with cents kept when they matter. */
+function fmtMoney(n: number): string {
+  return n < 1 ? `$${n.toFixed(2)}` : `$${Math.round(n)}`;
+}
+
 /**
- * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan is derived
+ * A protocol's farm plan: eight steps, each an action with a cost and a time. The plan is derived
  * from the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
- * Gas is priced by the protocol's main chain.
+ * Gas is priced by the protocol's main chain. The last step totals the plan's cost so plans are comparable.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const gas = fmtGas(gasFor(chain));
+  const gasNum = gasFor(chain);
   const action = actionFor(p, capital, chain);
   const second = secondActionFor(p, capital, chain);
+  const weekly = weeklyActionFor(p);
+  const rationale = holdRationaleFor(p, age, hold);
+  const weeks = Math.ceil(hold / 7);
+  const totalGas = gasNum * (2 + weeks);
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
@@ -477,12 +654,12 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '20 minutes',
     },
     {
-      text: `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.`,
+      text: `Each week, ${weekly}.`,
       cost: `about ${gas} of gas a week`,
       time: '10 minutes a week',
     },
     {
-      text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`,
+      text: `Hold the position for at least ${hold} days, ${rationale}.`,
       cost: `the $${capital} stays in the position`,
       time: `${hold} days`,
     },
@@ -495,6 +672,11 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
       cost: 'nothing but the log',
       time: '5 minutes',
+    },
+    {
+      text: `Total planned cost: ${fmtMoney(capital)} of capital stays in the position, plus about ${fmtMoney(totalGas)} of gas over ${weeks} weeks on ${chain} at about ${gas} a week.`,
+      cost: `${fmtMoney(capital)} capital in the position and about ${fmtMoney(totalGas)} of gas`,
+      time: `${hold} days in total`,
     },
   ];
 }
@@ -565,6 +747,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     model,
     model_version: MODEL_VERSION,
     fit,
+    backtest: backtestModel(snapshot),
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,
