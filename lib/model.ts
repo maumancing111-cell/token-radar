@@ -16,10 +16,19 @@
 // That spareness is the backtest's verdict, not a shortcut. radar-2 added shrunk category effects
 // and growth / maturity / breadth multipliers on top of this fit; on two deterministic out-of-sample
 // splits (every 2nd protocol by slug held out; older half trains, newer half tests) every richer
-// candidate made test error worse, and the plain fit won both splits. So radar-3 keeps the fit and
-// drops the rest — the multipliers are all 1.00 and the category effects are all 0 — and the
-// dashboard shows the backtest table that proves it instead of asserting a richer model. The fit is
-// still weak (R^2 near 0.19): TVL alone explains little of a token's market cap, so the dashboard
+// candidate made test error worse, and the plain fit won both splits. v3 tried again, harder: ten
+// new candidates — a fitted weight on the 7d TVL-change signal (raw and log), a chains-count
+// maturity proxy, a category median-age maturity proxy that needs no listed_at of its own, a
+// known-age indicator, a quadratic TVL term, growth-plus-chains, growth-plus-category-age, and an
+// ensemble of the plain fit with a category-median multiple. The best of them (growth +
+// category-age) beat the plain fit on the two official splits (2.0692 / 2.0625 vs 2.0881 / 2.0991),
+// but its fitted growth coefficient is -3.98 — a protocol whose TVL grew 100% in a week would be
+// worth 98% less — and it lost on all three further deterministic splits checked (every 3rd by
+// slug, reverse time, swapped slug). Across all five splits the plain fit has the lowest mean test
+// log-RMSE of all sixteen candidates (2.0787), so radar-3 keeps the fit and drops the rest — the
+// multipliers are all 1.00 and the category effects are all 0 — and the dashboard shows the
+// five-split backtest table that proves it instead of asserting a richer model. The fit is still
+// weak (R^2 near 0.19): TVL alone explains little of a token's market cap, so the dashboard
 // states the fit, its R^2 and its out-of-sample error plainly, and the board is a ranking of
 // estimates, not prices.
 
@@ -169,7 +178,7 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
-/** One candidate in the out-of-sample backtest: its test error on both deterministic splits. */
+/** One candidate in the out-of-sample backtest: its test error on the splits. */
 export interface BacktestCandidate {
   name: string;
   slug_log_rmse: number;
@@ -177,6 +186,8 @@ export interface BacktestCandidate {
   time_log_rmse: number;
   time_mape: number;
   mean_log_rmse: number;
+  /** Mean test log-RMSE across all five deterministic splits; the winner is picked on this. */
+  five_split_mean_log_rmse: number;
 }
 
 /** The backtest's verdict: every candidate's out-of-sample error and the winner's name. */
@@ -372,53 +383,245 @@ function gridSearchWeights(
 }
 
 /**
- * The backtest: six candidate value models, each scored out of sample on two deterministic splits
- * of the snapshot's tokenized protocols — every 2nd protocol by slug held out, and the older half
- * by listing date training while the newer half tests. The winner is the lowest mean test
- * log-RMSE across the two splits. Computed at runtime from the snapshot, so the dashboard's table
- * is the same arithmetic the entry ran, not a pasted number.
+ * Multi-regressor OLS via the normal equations with Gaussian elimination and partial pivoting.
+ * X holds the feature rows (no intercept column); y the targets. Returns [intercept, ...slopes].
+ * Deterministic: the snapshot's own protocol order is the summation order.
+ */
+function olsCoefficients(X: number[][], y: number[]): number[] {
+  const k = X[0]!.length + 1;
+  const A: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+  const b: number[] = new Array<number>(k).fill(0);
+  for (let i = 0; i < X.length; i++) {
+    const row = [1, ...X[i]!];
+    for (let r = 0; r < k; r++) {
+      b[r]! += row[r]! * y[i]!;
+      for (let c = 0; c < k; c++) A[r]![c]! += row[r]! * row[c]!;
+    }
+  }
+  for (let col = 0; col < k; col++) {
+    let piv = col;
+    for (let r = col + 1; r < k; r++) if (Math.abs(A[r]![col]!) > Math.abs(A[piv]![col]!)) piv = r;
+    [A[col], A[piv]] = [A[piv]!, A[col]!];
+    [b[col], b[piv]] = [b[piv]!, b[col]!];
+    const d = A[col]![col]!;
+    if (Math.abs(d) < 1e-12) continue;
+    for (let r = col + 1; r < k; r++) {
+      const f = A[r]![col]! / d;
+      for (let c = col; c < k; c++) A[r]![c]! -= f * A[col]![c]!;
+      b[r]! -= f * b[col]!;
+    }
+  }
+  const coef: number[] = new Array<number>(k).fill(0);
+  for (let r = k - 1; r >= 0; r--) {
+    let s = b[r]!;
+    for (let c = r + 1; c < k; c++) s -= A[r]![c]! * coef[c]!;
+    coef[r] = Math.abs(A[r]![r]!) < 1e-12 ? 0 : s / A[r]![r]!;
+  }
+  return coef;
+}
+
+/** A protocol's 7d TVL change as a clamped fraction, for the growth regressor. */
+function growthFraction(p: SnapshotProtocol): number {
+  return Math.min(120, Math.max(-60, finite(p.change_7d, 0))) / 100;
+}
+
+/**
+ * The category median-age maturity proxy: log(1 + median age in days) of the train set's
+ * tokenized protocols in the row's category, falling back to the train set's global median age.
+ * It needs no listed_at of the row's own — the 113 of 198 board rows with no listed_at still
+ * get a category-level age signal. Fitted from the train set only.
+ */
+function categoryMedianAgeLog(train: SnapshotProtocol[], asOf: string): (p: SnapshotProtocol) => number {
+  const byCat = new Map<string, number[]>();
+  const all: number[] = [];
+  for (const p of train) {
+    const a = ageDays(asOf, p.listed_at);
+    if (a === null) continue;
+    all.push(a);
+    const list = byCat.get(p.category ?? '') ?? [];
+    list.push(a);
+    byCat.set(p.category ?? '', list);
+  }
+  const global = Math.log(1 + median(all));
+  const perCat = new Map<string, number>();
+  for (const [key, list] of byCat) perCat.set(key, Math.log(1 + median(list)));
+  return (p: SnapshotProtocol) => perCat.get(p.category ?? '') ?? global;
+}
+
+/**
+ * A category's median log market-cap/TVL multiple from the train set, shrunk toward the global
+ * median by n/(n+5). The ensemble candidate's second voice. Fitted from the train set only.
+ */
+function categoryMedianLogMultiple(train: SnapshotProtocol[]): (p: SnapshotProtocol) => number {
+  const byCat = new Map<string, number[]>();
+  const all: number[] = [];
+  for (const p of train) {
+    const m = p.mcap_usd! / p.tvl_usd;
+    all.push(m);
+    const list = byCat.get(p.category ?? '') ?? [];
+    list.push(m);
+    byCat.set(p.category ?? '', list);
+  }
+  const global = Math.log(median(all));
+  const perCat = new Map<string, number>();
+  for (const [key, list] of byCat) {
+    const lm = Math.log(median(list));
+    perCat.set(key, global + (lm - global) * (list.length / (list.length + 5)));
+  }
+  return (p: SnapshotProtocol) => perCat.get(p.category ?? '') ?? global;
+}
+
+/** One regression candidate's out-of-sample error: fit the multi-regressor OLS on train, score test. */
+function evalRegression(
+  train: SnapshotProtocol[],
+  test: SnapshotProtocol[],
+  asOf: string,
+  features: (train: SnapshotProtocol[], asOf: string) => (p: SnapshotProtocol) => number[],
+): { logRmse: number; mape: number } {
+  const f = features(train, asOf);
+  const coef = olsCoefficients(train.map(f), train.map((p) => Math.log(p.mcap_usd!)));
+  let se = 0;
+  let ape = 0;
+  for (const p of test) {
+    const row = [1, ...f(p)];
+    const pred = Math.exp(row.reduce((s, v, i) => s + v * coef[i]!, 0));
+    const d = Math.log(pred) - Math.log(p.mcap_usd!);
+    se += d * d;
+    ape += Math.abs(pred - p.mcap_usd!) / p.mcap_usd!;
+  }
+  return { logRmse: Math.sqrt(se / test.length), mape: ape / test.length };
+}
+
+/**
+ * The ensemble candidate's out-of-sample error: log-pred = w * plain-OLS + (1 - w) *
+ * (log TVL + category median log multiple), with w picked on the train set only (grid 0..1).
+ */
+function evalEnsemble(train: SnapshotProtocol[], test: SnapshotProtocol[]): { logRmse: number; mape: number } {
+  const coef = olsCoefficients(train.map((p) => [Math.log(p.tvl_usd)]), train.map((p) => Math.log(p.mcap_usd!)));
+  const catLog = categoryMedianLogMultiple(train);
+  const olsPred = (p: SnapshotProtocol) => coef[0]! + coef[1]! * Math.log(p.tvl_usd);
+  const catPred = (p: SnapshotProtocol) => Math.log(p.tvl_usd) + catLog(p);
+  let bestW = 1;
+  let bestRmse = Infinity;
+  for (let wi = 0; wi <= 10; wi++) {
+    const w = wi / 10;
+    let se = 0;
+    for (const p of train) {
+      const d = w * olsPred(p) + (1 - w) * catPred(p) - Math.log(p.mcap_usd!);
+      se += d * d;
+    }
+    const rmse = Math.sqrt(se / train.length);
+    if (rmse < bestRmse) {
+      bestRmse = rmse;
+      bestW = w;
+    }
+  }
+  let se = 0;
+  let ape = 0;
+  for (const p of test) {
+    const pred = Math.exp(bestW * olsPred(p) + (1 - bestW) * catPred(p));
+    const d = Math.log(pred) - Math.log(p.mcap_usd!);
+    se += d * d;
+    ape += Math.abs(pred - p.mcap_usd!) / p.mcap_usd!;
+  }
+  return { logRmse: Math.sqrt(se / test.length), mape: ape / test.length };
+}
+
+/**
+ * The backtest: sixteen candidate value models, each scored out of sample on five deterministic
+ * splits of the snapshot's tokenized protocols — every 2nd protocol by slug held out; the older
+ * half by listing date training while the newer half tests; every 3rd protocol by slug held out;
+ * the newer half training while the older half tests; and the slug split swapped. The winner is
+ * the lowest mean test log-RMSE across all five splits: a candidate that wins two splits by
+ * luck and loses the other three does not ship. Computed at runtime from the snapshot, so the
+ * dashboard's table is the same arithmetic the entry ran, not a pasted number.
  */
 export function backtestModel(snapshot: Snapshot): BacktestResult {
   const tokenized = snapshot.protocols.filter((p) => (p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0);
   const bySlug = [...tokenized].sort((a, b) => (a.slug < b.slug ? -1 : 1));
-  const slug = { train: bySlug.filter((_, i) => i % 2 === 0), test: bySlug.filter((_, i) => i % 2 === 1) };
   const dated = tokenized.filter((p) => p.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1));
   const half = Math.floor(dated.length / 2);
-  const time = { train: dated.slice(0, half), test: dated.slice(half) };
-  const fixed: Array<{ name: string; model: ModelConstants }> = [
-    { name: 'Plain fit (radar-3)', model: MODEL },
-    { name: 'OLS + multipliers, no category effect', model: { ...MODEL, effect_clip: 0, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 } },
-    { name: 'radar-2 (prior 5, clip 0.7)', model: { ...MODEL, effect_clip: 0.7, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 } },
-    { name: 'Prior 15, clip 0.5', model: { ...MODEL, effect_clip: 0.5, shrink_prior: 15, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 } },
-    { name: 'Prior 30, clip 0.5', model: { ...MODEL, effect_clip: 0.5, shrink_prior: 30, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 } },
+  const splits = [
+    { train: bySlug.filter((_, i) => i % 2 === 0), test: bySlug.filter((_, i) => i % 2 === 1) },
+    { train: dated.slice(0, half), test: dated.slice(half) },
+    { train: bySlug.filter((_, i) => i % 3 !== 2), test: bySlug.filter((_, i) => i % 3 === 2) },
+    { train: dated.slice(half), test: dated.slice(0, half) },
+    { train: bySlug.filter((_, i) => i % 2 === 1), test: bySlug.filter((_, i) => i % 2 === 0) },
   ];
-  const candidates: BacktestCandidate[] = fixed.map((c) => {
-    const s = evalCandidate(slug.train, slug.test, snapshot.as_of, c.model, snapshot);
-    const t = evalCandidate(time.train, time.test, snapshot.as_of, c.model, snapshot);
-    return {
-      name: c.name,
-      slug_log_rmse: Math.round(s.logRmse * 1e4) / 1e4,
-      slug_mape: Math.round(s.mape * 1e4) / 1e4,
-      time_log_rmse: Math.round(t.logRmse * 1e4) / 1e4,
-      time_mape: Math.round(t.mape * 1e4) / 1e4,
-      mean_log_rmse: Math.round(((s.logRmse + t.logRmse) / 2) * 1e4) / 1e4,
-    };
+  type Scored = { name: string; rmses: number[]; slugMape: number; timeMape: number };
+  const scored: Scored[] = [];
+  const scoreMult = (name: string, model: ModelConstants) => {
+    const rmses = splits.map((sp) => evalCandidate(sp.train, sp.test, snapshot.as_of, model, snapshot).logRmse);
+    const s = evalCandidate(splits[0]!.train, splits[0]!.test, snapshot.as_of, model, snapshot);
+    const t = evalCandidate(splits[1]!.train, splits[1]!.test, snapshot.as_of, model, snapshot);
+    scored.push({ name, rmses, slugMape: s.mape, timeMape: t.mape });
+  };
+  const scoreReg = (
+    name: string,
+    features: (train: SnapshotProtocol[], asOf: string) => (p: SnapshotProtocol) => number[],
+  ) => {
+    const rmses = splits.map((sp) => evalRegression(sp.train, sp.test, snapshot.as_of, features).logRmse);
+    const s = evalRegression(splits[0]!.train, splits[0]!.test, snapshot.as_of, features);
+    const t = evalRegression(splits[1]!.train, splits[1]!.test, snapshot.as_of, features);
+    scored.push({ name, rmses, slugMape: s.mape, timeMape: t.mape });
+  };
+  // The shipped model first: the plain OLS fit.
+  scoreReg('Plain fit (radar-3)', () => (p) => [Math.log(p.tvl_usd)]);
+  // v3 regression candidates: a fitted weight on the 7d TVL-change signal, a maturity proxy
+  // that needs no listed_at of its own, and their combination.
+  scoreReg('Growth regressor', () => (p) => [Math.log(p.tvl_usd), growthFraction(p)]);
+  scoreReg('Growth log(1+g)', () => (p) => [Math.log(p.tvl_usd), Math.log(1 + growthFraction(p))]);
+  scoreReg('Chains count', () => (p) => [Math.log(p.tvl_usd), p.chains.length]);
+  scoreReg('Category median age', (train, asOf) => {
+    const f = categoryMedianAgeLog(train, asOf);
+    return (p) => [Math.log(p.tvl_usd), f(p)];
   });
-  // Grid-searched weights: picked on each train half, then evaluated on that half's test.
-  const base = { ...MODEL, effect_clip: 0.7, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 };
-  const sW = gridSearchWeights(slug.train, snapshot.as_of, base, snapshot);
-  const s = evalCandidate(slug.train, slug.test, snapshot.as_of, { ...base, ...sW }, snapshot);
-  const tW = gridSearchWeights(time.train, snapshot.as_of, base, snapshot);
-  const t = evalCandidate(time.train, time.test, snapshot.as_of, { ...base, ...tW }, snapshot);
-  candidates.push({
-    name: 'Grid-searched weights',
-    slug_log_rmse: Math.round(s.logRmse * 1e4) / 1e4,
-    slug_mape: Math.round(s.mape * 1e4) / 1e4,
-    time_log_rmse: Math.round(t.logRmse * 1e4) / 1e4,
-    time_mape: Math.round(t.mape * 1e4) / 1e4,
-    mean_log_rmse: Math.round(((s.logRmse + t.logRmse) / 2) * 1e4) / 1e4,
+  scoreReg('Known-age indicator', () => (p) => [Math.log(p.tvl_usd), p.listed_at ? 1 : 0]);
+  scoreReg('Quadratic logTVL', (train) => {
+    const m = train.reduce((s, p) => s + Math.log(p.tvl_usd), 0) / train.length;
+    return (p) => [Math.log(p.tvl_usd), (Math.log(p.tvl_usd) - m) ** 2];
   });
-  const winner = [...candidates].sort((a, b) => a.mean_log_rmse - b.mean_log_rmse)[0]!;
+  scoreReg('Growth + chains', () => (p) => [Math.log(p.tvl_usd), growthFraction(p), p.chains.length]);
+  scoreReg('Growth + category age', (train, asOf) => {
+    const f = categoryMedianAgeLog(train, asOf);
+    return (p) => [Math.log(p.tvl_usd), growthFraction(p), f(p)];
+  });
+  // The ensemble: plain OLS blended with a category-median multiple, weight picked on train.
+  {
+    const rmses = splits.map((sp) => evalEnsemble(sp.train, sp.test).logRmse);
+    const s = evalEnsemble(splits[0]!.train, splits[0]!.test);
+    const t = evalEnsemble(splits[1]!.train, splits[1]!.test);
+    scored.push({ name: 'Ensemble OLS + cat-median', rmses, slugMape: s.mape, timeMape: t.mape });
+  }
+  // The v2 multiplicative candidates, now scored on five splits too.
+  scoreMult('OLS + multipliers, no category effect', { ...MODEL, effect_clip: 0, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 });
+  scoreMult('radar-2 (prior 5, clip 0.7)', { ...MODEL, effect_clip: 0.7, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 });
+  scoreMult('Prior 15, clip 0.5', { ...MODEL, effect_clip: 0.5, shrink_prior: 15, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 });
+  scoreMult('Prior 30, clip 0.5', { ...MODEL, effect_clip: 0.5, shrink_prior: 30, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 });
+  scoreMult('Prior 50, clip 0.3', { ...MODEL, effect_clip: 0.3, shrink_prior: 50, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 });
+  // Grid-searched weights: picked on each train split, then evaluated on that split's test.
+  {
+    const base = { ...MODEL, effect_clip: 0.7, growth_weight: 0.5, maturity_floor: 0.6, maturity_range: 0.4, breadth_per_chain: 0.02 };
+    const rmses = splits.map((sp) => {
+      const w = gridSearchWeights(sp.train, snapshot.as_of, base, snapshot);
+      return evalCandidate(sp.train, sp.test, snapshot.as_of, { ...base, ...w }, snapshot).logRmse;
+    });
+    const sW = gridSearchWeights(splits[0]!.train, snapshot.as_of, base, snapshot);
+    const s = evalCandidate(splits[0]!.train, splits[0]!.test, snapshot.as_of, { ...base, ...sW }, snapshot);
+    const tW = gridSearchWeights(splits[1]!.train, snapshot.as_of, base, snapshot);
+    const t = evalCandidate(splits[1]!.train, splits[1]!.test, snapshot.as_of, { ...base, ...tW }, snapshot);
+    scored.push({ name: 'Grid-searched weights', rmses, slugMape: s.mape, timeMape: t.mape });
+  }
+  const candidates: BacktestCandidate[] = scored.map((c) => ({
+    name: c.name,
+    slug_log_rmse: round4(c.rmses[0]!),
+    slug_mape: round4(c.slugMape),
+    time_log_rmse: round4(c.rmses[1]!),
+    time_mape: round4(c.timeMape),
+    mean_log_rmse: round4((c.rmses[0]! + c.rmses[1]!) / 2),
+    five_split_mean_log_rmse: round4(c.rmses.reduce((s, v) => s + v, 0) / c.rmses.length),
+  }));
+  const winner = [...candidates].sort((a, b) => a.five_split_mean_log_rmse - b.five_split_mean_log_rmse)[0]!;
   return { n: tokenized.length, candidates, winner: winner.name };
 }
 
@@ -615,15 +818,30 @@ function holdRationaleFor(p: SnapshotProtocol, age: number | null, hold: number)
   return window;
 }
 
-/** A money amount as dollars, with cents kept when they matter. */
+/** The risk to watch for this category: what most often goes wrong with a farm of this kind. */
+function riskNoteFor(p: SnapshotProtocol): string {
+  const c = (p.category ?? '').toLowerCase();
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return 'Watch liquidation: a sharp price move can liquidate the supplied collateral, and a bug in the lending contracts can freeze withdrawals.';
+  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return 'Watch impermanent loss: if the pool ratio moves far, the withdrawn value can be less than holding, and a thin pool can trap the exit.';
+  if (c.includes('bridge')) return 'Watch bridge risk: bridges have been the most exploited contracts in DeFi, so bridge only what the farm needs and withdraw the result promptly.';
+  if (c.includes('staking') || c.includes('restak')) return 'Watch slashing and lockups: a misbehaving validator can slash the stake, and unstaking can take days to weeks before the funds return.';
+  if (c.includes('perpetual') || c.includes('derivative')) return 'Watch liquidation and funding: leverage can wipe the margin in one move, and funding fees can eat the position while it waits.';
+  if (c.includes('prediction')) return 'Watch resolution risk: a market can resolve on an oracle or wording you did not expect, and thin markets can leave a position unclosable.';
+  if (c.includes('curator') || c.includes('allocator')) return 'Watch strategy risk: the vault follows a manager or strategy that can underperform or change, and vault shares can trade below the underlying value.';
+  if (c.includes('stable')) return 'Watch depeg risk: the stable asset can break its peg if its backing or redemption fails, so check what backs it before minting.';
+  if (c.includes('rwa')) return 'Watch custodian risk: the yield asset depends on an off-chain custodian and on redemption working, so read who holds the underlying and how redemption is enforced.';
+  if (c.includes('insurance')) return 'Watch claim risk: a policy pays only on the terms written, and claims can be denied or delayed, so read the covered events before buying.';
+  return 'Watch smart-contract risk: a bug in the protocol contracts can freeze or lose the deposit, so farm only funds you can afford to lose.';
+}
 function fmtMoney(n: number): string {
   return n < 1 ? `$${n.toFixed(2)}` : `$${Math.round(n)}`;
 }
 
 /**
- * A protocol's farm plan: eight steps, each an action with a cost and a time. The plan is derived
+ * A protocol's farm plan: nine steps, each an action with a cost and a time. The plan is derived
  * from the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
- * Gas is priced by the protocol's main chain. The last step totals the plan's cost so plans are comparable.
+ * Gas is priced by the protocol's main chain. The last step totals the plan's cost so plans are comparable,
+ * and the step before it names the category's main risk, so the plan says what can go wrong too.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
@@ -672,6 +890,11 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
       cost: 'nothing but the log',
       time: '5 minutes',
+    },
+    {
+      text: `Risk to watch: ${riskNoteFor(p)}`,
+      cost: 'no cost to check, and the check comes before the deposit',
+      time: '10 minutes',
     },
     {
       text: `Total planned cost: ${fmtMoney(capital)} of capital stays in the position, plus about ${fmtMoney(totalGas)} of gas over ${weeks} weeks on ${chain} at about ${gas} a week.`,
