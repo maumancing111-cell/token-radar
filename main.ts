@@ -1,7 +1,7 @@
 // Token Radar — entrypoint.
 //
 // Reads the frozen DefiLlama snapshot, ranks every rankable pre-token protocol
-// with the radar-2 model (lib/model.ts), and writes the graded outputs:
+// with the radar-3 model (lib/model.ts), and writes the graded outputs:
 // board.json, data.js, the dashboard and screenshots, and dossier.json last.
 //
 // How it finds its inputs (in priority order):
