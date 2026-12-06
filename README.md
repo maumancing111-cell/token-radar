@@ -15,22 +15,28 @@ static, offline dashboard with a farm plan for every row.
   $50M floor — ranked by implied value, ranks 1–198.
 - **Model (radar-3):** plain OLS fit of `log(market cap)` on `log(TVL)` over the snapshot's
   128 tokenized protocols, fitted at runtime, never hardcoded: intercept 6.96, slope 0.52,
-  R² 0.19. Six candidate models were backtested out of sample on two deterministic splits
-  (slug holdout and time split); the plain fit won both splits (mean test log-RMSE 2.09),
-  so category effects and multiplier weights were tested and dropped — the dashboard
-  shows the full backtest table instead of asserting a richer model. Implied value is the
-  fitted value, no tilt.
-- **Farm plans:** 8 steps per protocol, derived from its own category, chains, TVL and age,
+  R² 0.19. Sixteen candidate models were backtested out of sample on five deterministic
+  splits (slug holdout, time split, every-3rd slug, reverse time, swapped slug); the plain
+  fit has the lowest mean test log-RMSE across all five (2.08), so category effects,
+  growth and category-age signals, and multiplier weights were tested and dropped — the
+  dashboard shows the full backtest table instead of asserting a richer model. v3 tried
+  again, harder: the best new candidate (growth + category age) won the two headline
+  splits narrowly but lost the other three and carried an implausible fitted coefficient,
+  so it does not ship. Implied value is the fitted value, no tilt.
+- **Farm plans:** 9 steps per protocol, derived from its own category, chains, TVL and age,
   with capital by TVL tier ($250 / $150 / $100 / $50), gas priced by main chain
   (Ethereum ~$12, Solana ~$0.05, Base/Arbitrum/Optimism ~$1, others ~$0.50), a weekly
-  action and hold rationale that vary by category, and a final step totalling the plan's
-  cost (capital in the position + gas over the hold).
+  action and hold rationale that vary by category, a category-specific risk note, and a
+  final step totalling the plan's cost (capital in the position + gas over the hold).
 - **Dashboard:** dark static page (`dashboard/index.html` + `app.css` + `app.js`, no network).
   Sortable board, text search, category filter, watchlist-only toggle, pre-token / live-token
   tabs, a model strip under the lede (formula, R², out-of-sample error), and a detail view
   per protocol with the full model breakdown, farm plan and comparables (each with TVL,
-  multiple and a one-line reason). The live view shows the top 24 live-token protocols by
-  market cap, apart from the ranking.
+  multiple and a one-line reason). The model panel adds a TVL-vs-implied scatter (log
+  scales): the 198 pre-token rows sit on the fitted line, while the 24 live-token
+  protocols' actual market caps scatter around it — that scatter is what R² 0.19 looks
+  like. The live view shows the top 24 live-token protocols by market cap, apart from
+  the ranking.
 - **Determinism:** two runs produce byte-identical `board.json`, `data.js` and `dossier.json`.
 
 ## How to run it
@@ -54,8 +60,9 @@ Running plain `node main.ts` with no flags also works: it reads `/input/snapshot
   value, farm plans.
 - `vendor/makefun-board.ts` — make.fun's dossier library, copied byte-for-byte.
 - `dashboard/` — the static dashboard (index.html, app.css, app.js).
-- `screenshots/` — 1-board.png (board), 2-detail.png (detail view), 3-filtered.png
-  (category filter), all 1440×900, taken of this dashboard with Playwright.
+- `screenshots/` — 1-board.png (board), 2-detail.png (detail view), 3-model.png
+  (model panel: formula, scatter, backtest table), all 1440×900, taken of this dashboard
+  with Playwright.
 
 ## Honesty note
 
