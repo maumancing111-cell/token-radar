@@ -158,8 +158,8 @@
     return el('section', { class: 'strip', 'aria-label': 'The model in one line' },
       el('div', { class: 'strip-item' }, el('span', { text: 'Model ' }), el('b', { text: DATA.model_version }), el('span', { text: '  log(mcap) = ' + DATA.fit.intercept.toFixed(2) + ' + ' + DATA.fit.slope.toFixed(2) + ' x log(TVL)' })),
       el('div', { class: 'strip-item' }, el('span', { text: 'R² ' }), el('b', { text: DATA.fit.r_squared.toFixed(2) }), el('span', { text: ', n = ' + DATA.fit.n })),
-      winner ? el('div', { class: 'strip-item' }, el('span', { text: 'Out-of-sample log-RMSE ' }), el('b', { text: winner.mean_log_rmse.toFixed(2) }), el('span', { text: ' — the plain fit beats 5 richer models on both splits' })) : null,
-      el('div', { class: 'strip-item' }, el('span', { text: 'Category effects and multiplier weights were tested and dropped: they made test error worse.' }))
+      winner ? el('div', { class: 'strip-item' }, el('span', { text: 'Out-of-sample log-RMSE ' }), el('b', { text: winner.five_split_mean_log_rmse.toFixed(2) }), el('span', { text: ' (5-split mean) — the plain fit beats 15 candidates' })) : null,
+      el('div', { class: 'strip-item' }, el('span', { text: 'Growth, category-age and multiplier weights were tested and dropped: none beat the plain fit across five splits.' }))
     );
   }
 
@@ -275,6 +275,64 @@
     );
   }
 
+  // TVL against implied value, log scales: one dot per pre-token row, the fitted line through
+  // them, and the live-token protocols' actual market caps for contrast. The pre-token dots sit
+  // exactly on the line — implied value comes from TVL alone — while the live dots scatter
+  // around it, which is what the R² 0.19 looks like. Pure inline SVG, built as markup
+  // (no namespace literal, no network).
+  function scatter() {
+    var rows = DATA.rows;
+    var live = DATA.live || [];
+    var xs = rows.map(function (r) { return Math.log10(Math.max(1, r.tvl_usd)); });
+    var ys = rows.map(function (r) { return Math.log10(Math.max(1, r.implied_value_usd)); });
+    live.forEach(function (r) {
+      xs.push(Math.log10(Math.max(1, r.tvl_usd)));
+      ys.push(Math.log10(Math.max(1, r.mcap_usd || 1)));
+    });
+    var x0 = Math.floor(Math.min.apply(null, xs)), x1 = Math.ceil(Math.max.apply(null, xs));
+    var y0 = Math.floor(Math.min.apply(null, ys)), y1 = Math.ceil(Math.max.apply(null, ys));
+    var W = 660, H = 280, L = 58, R = 36, T = 12, B = 34;
+    var px = function (x) { return L + (x - x0) / (x1 - x0) * (W - L - R); };
+    var py = function (y) { return T + (1 - (y - y0) / (y1 - y0)) * (H - T - B); };
+    var f2 = function (n) { return Math.round(n * 100) / 100; };
+    function tickFmt(v) {
+      if (v >= 9) return '$' + Math.round(Math.pow(10, v - 9)) + 'B';
+      if (v >= 6) return '$' + Math.round(Math.pow(10, v - 6)) + 'M';
+      return '$' + Math.round(Math.pow(10, v - 3)) + 'K';
+    }
+    var esc = function (s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); };
+    var parts = ['<svg viewBox="0 0 ' + W + ' ' + H + '" class="scatter" role="img" aria-label="Scatter of TVL against implied value for pre-token rows and actual market cap for live-token protocols, log scales, with the fitted line">'];
+    var gx;
+    for (gx = x0; gx <= x1; gx++) {
+      parts.push('<line x1="' + f2(px(gx)) + '" y1="' + T + '" x2="' + f2(px(gx)) + '" y2="' + (H - B) + '" class="grid"/>');
+      parts.push('<text x="' + f2(px(gx)) + '" y="' + (H - B + 18) + '" class="axis" text-anchor="middle">' + tickFmt(gx) + '</text>');
+    }
+    var gy;
+    for (gy = y0; gy <= y1; gy++) {
+      parts.push('<line x1="' + L + '" y1="' + f2(py(gy)) + '" x2="' + (W - R) + '" y2="' + f2(py(gy)) + '" class="grid"/>');
+      parts.push('<text x="' + (L - 8) + '" y="' + f2(py(gy) + 4) + '" class="axis" text-anchor="end">' + tickFmt(gy) + '</text>');
+    }
+    parts.push('<text x="' + f2((L + W - R) / 2) + '" y="' + (H - 4) + '" class="axis-label" text-anchor="middle">TVL (log scale)</text>');
+    parts.push('<text x="0" y="0" class="axis-label" text-anchor="middle" transform="translate(14 ' + f2((T + H - B) / 2) + ') rotate(-90)">Implied value (log scale)</text>');
+    // The fitted line: log10(implied) = (a + b * ln TVL) / ln 10.
+    var f = DATA.fit;
+    var ln10 = Math.log(10);
+    var yAt = function (lx) { return (f.intercept + f.slope * lx * ln10) / ln10; };
+    parts.push('<line x1="' + f2(px(x0)) + '" y1="' + f2(py(yAt(x0))) + '" x2="' + f2(px(x1)) + '" y2="' + f2(py(yAt(x1))) + '" class="fit-line"/>');
+    rows.forEach(function (r, i) {
+      parts.push('<circle cx="' + f2(px(xs[i])) + '" cy="' + f2(py(ys[i])) + '" r="3" class="' + (r.watchlist ? 'dot watch' : 'dot') + '"><title>' + esc('#' + r.rank + ' ' + r.name + ' — TVL ' + fmtUsd(r.tvl_usd) + ', implied ' + fmtUsd(r.implied_value_usd)) + '</title></circle>');
+    });
+    live.forEach(function (r) {
+      parts.push('<circle cx="' + f2(px(Math.log10(Math.max(1, r.tvl_usd)))) + '" cy="' + f2(py(Math.log10(Math.max(1, r.mcap_usd || 1)))) + '" r="3.5" class="dot live"><title>' + esc(r.name + ' (live token) — TVL ' + fmtUsd(r.tvl_usd) + ', market cap ' + fmtUsd(r.mcap_usd)) + '</title></circle>');
+    });
+    parts.push('</svg>');
+    return el('div', { class: 'scatter-wrap' },
+      el('h3', { text: 'TVL against implied value — every row, log scales' }),
+      el('div', { html: parts.join('') }),
+      el('p', { class: 'note', text: 'Teal and amber dots are the ' + rows.length + ' pre-token rows (amber: watchlist): they sit exactly on the fitted line, because implied value comes from TVL alone. The white dots are the ' + live.length + ' live-token protocols\u2019 actual market caps — their scatter around the line is what R² ' + DATA.fit.r_squared.toFixed(2) + ' looks like: TVL explains about a fifth of a token\u2019s market cap, so the ranking is a rough estimate, not a price.' })
+    );
+  }
+
   function modelPanel() {
     var fit = DATA.fit;
     var m = DATA.model;
@@ -285,7 +343,7 @@
         el('td', null, el('b', { text: c.name }), win ? el('span', { class: 'badge', text: 'SHIPPED' }) : null),
         el('td', { class: 'num', text: c.slug_log_rmse.toFixed(2) }),
         el('td', { class: 'num', text: c.time_log_rmse.toFixed(2) }),
-        el('td', { class: 'num', text: c.mean_log_rmse.toFixed(2) }),
+        el('td', { class: 'num', text: c.five_split_mean_log_rmse.toFixed(2) }),
         el('td', { class: 'num', text: ((c.slug_mape + c.time_mape) / 2 * 100).toFixed(0) + '%' })
       );
     });
@@ -297,20 +355,21 @@
         el('br'),
         'implied = round( exp(', el('b', { text: fit.intercept.toFixed(2) }), ' + ', el('b', { text: fit.slope.toFixed(2) }), ' x log(TVL) ) )   —   every multiplier is x1.00 in ', el('b', { text: DATA.model_version }), ': the backtest below set them to one.'
       ),
+      scatter(),
       el('div', { class: 'model-cols' },
         el('div', null,
           el('h3', { text: 'What the fit means' }),
-          el('p', { class: 'note', text: 'TVL explains only about a fifth of a token\u2019s market cap (R² ' + fit.r_squared.toFixed(2) + '), so the ranking is a rough estimate: a protocol twice as large in TVL is typically worth about 2^' + fit.slope.toFixed(2) + ' = ' + Math.pow(2, fit.slope).toFixed(2) + 'x as much, all else equal. radar-2 added shrunk category effects and growth, maturity and breadth multipliers on top of this fit; the backtest tried them at several settings and dropped them all, because every richer candidate made out-of-sample error worse on both splits. The plain fit is what ships, and the table proves it instead of asserting a richer model. Age is the time since the protocol was first listed; an unlisted age uses ' + m.unknown_age_days + ' days. This is an estimate, not a price.' })
+          el('p', { class: 'note', text: 'TVL explains only about a fifth of a token\u2019s market cap (R² ' + fit.r_squared.toFixed(2) + '), so the ranking is a rough estimate: a protocol twice as large in TVL is typically worth about 2^' + fit.slope.toFixed(2) + ' = ' + Math.pow(2, fit.slope).toFixed(2) + 'x as much, all else equal. radar-2 added shrunk category effects and growth, maturity and breadth multipliers on top of this fit; v3 tried fitted growth and category-age signals as well. The best of them won the two headline splits narrowly but lost the other three, and its fitted growth coefficient was implausible, so the plain fit stays — the table proves it instead of asserting a richer model. Age is the time since the protocol was first listed; an unlisted age uses ' + m.unknown_age_days + ' days. This is an estimate, not a price.' })
         ),
         el('div', null,
           el('h3', { text: 'Backtest: out-of-sample error (log-RMSE)' }),
           el('div', { class: 'cat-table' },
             el('table', null,
-              el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Candidate' }), el('th', { scope: 'col', text: 'Slug split' }), el('th', { scope: 'col', text: 'Time split' }), el('th', { scope: 'col', text: 'Mean' }), el('th', { scope: 'col', text: 'MAPE' }))),
+              el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Candidate' }), el('th', { scope: 'col', text: 'Slug split' }), el('th', { scope: 'col', text: 'Time split' }), el('th', { scope: 'col', text: '5-split mean' }), el('th', { scope: 'col', text: 'MAPE' }))),
               el('tbody', null, btRows)
             )
           ),
-          el('p', { class: 'note', text: 'Two deterministic splits of the ' + (bt ? bt.n : fit.n) + ' tokenized protocols: every 2nd protocol by slug held out, and the older half by listing date training while the newer half tests. Each candidate is fitted on the train half only and scored on the test half. Lower is better; the grid-searched weights were picked on the train half, so their test error stays honest.' })
+          el('p', { class: 'note', text: 'Five deterministic splits of the ' + (bt ? bt.n : fit.n) + ' tokenized protocols: every 2nd protocol by slug held out; the older half by listing date training while the newer half tests; every 3rd by slug held out; the newer half training while the older half tests; and the slug split swapped. Each candidate is fitted on the train split only and scored on its test split. Lower is better; the winner is the lowest 5-split mean, so a candidate that wins two splits by luck and loses the other three does not ship. The grid-searched weights were picked on the train split, so their test error stays honest.' })
         )
       ),
       el('p', { class: 'note' },
@@ -377,7 +436,7 @@
         el('div', null, el('span', { text: 'Combined multiplier' }), el('b', { class: 'num', text: 'x' + row.combined_multiplier.toFixed(2) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num good', text: fmtUsd(row.implied_value_usd) }))
       ),
-      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': log(mcap) = ' + DATA.fit.intercept.toFixed(2) + ' + ' + DATA.fit.slope.toFixed(2) + ' x log(TVL), R² ' + DATA.fit.r_squared.toFixed(2) + '. Every multiplier is x1.00: the backtest found no multiplier that improved out-of-sample error. The page recomputes this row as ' + fmtUsd(recomputed) + (recomputed === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
+      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': log(mcap) = ' + DATA.fit.intercept.toFixed(2) + ' + ' + DATA.fit.slope.toFixed(2) + ' x log(TVL), R² ' + DATA.fit.r_squared.toFixed(2) + '. Every multiplier is x1.00: the backtest (16 candidates, five splits) found no multiplier that improved out-of-sample error. The page recomputes this row as ' + fmtUsd(recomputed) + (recomputed === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan — ' + row.farm_steps.length + ' steps' }),
