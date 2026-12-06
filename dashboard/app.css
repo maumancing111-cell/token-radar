@@ -188,6 +188,18 @@ tbody tr[data-selected="true"] { background: color-mix(in srgb, var(--accent) 12
 .comps li button .why { grid-column: 1 / -1; font-family: var(--font-body); font-size: 12px; color: var(--muted); white-space: normal; }
 tr.winner td { background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
 
+/* TVL-vs-implied scatter: log scales, one dot per row, the fitted line through them. */
+.scatter-wrap { display: grid; gap: var(--step-2); }
+.scatter-wrap h3 { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.scatter { width: 100%; height: auto; display: block; }
+.scatter .grid { stroke: var(--border); stroke-width: 1; }
+.scatter .fit-line { stroke: var(--accent); stroke-width: 2; }
+.scatter .dot { fill: var(--accent); opacity: 0.7; }
+.scatter .dot.watch { fill: var(--amber); opacity: 0.9; }
+.scatter .dot.live { fill: var(--ink); opacity: 0.9; }
+.scatter .axis { fill: var(--muted); font-size: 11px; font-family: var(--font-num); }
+.scatter .axis-label { fill: var(--muted); font-size: 12px; }
+
 @media (max-width: 900px) {
   .shell { padding: var(--step-4); }
   .lede { grid-template-columns: 1fr; gap: var(--step-4); }
